@@ -218,3 +218,8 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+# Project Aegis Data Protection (DO NOT UPLOAD PATIENT DATA)
+data/
+*.psv
+*.csv
+*.parquet
