@@ -30,4 +30,4 @@ for s in sets:
     print(f"Downloading set {s} to {dest} (a few minutes) ...")
     subprocess.run(["aws", "s3", "sync", "--no-sign-request", "--only-show-errors", src, str(dest)], check=True)
     print(f"  files now in folder: {len(list(dest.glob('*.psv'))):,}")
-print("Done. Next: python scripts/01_explore.py") forgot this one idk its name download data it was called by claude ig
+print("Done. Next: python scripts/01_explore.py")
