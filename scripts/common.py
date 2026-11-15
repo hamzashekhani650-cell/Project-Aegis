@@ -1,0 +1,313 @@
+"""
+Shared code for every Aegis script.
+
+All the scripts import this file, so settings, feature building, corruption code
+and scoring live in ONE place. If something needs changing, change it here (or in
+config/settings.yaml), not in several scripts.
+"""
+import hashlib
+import json
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import yaml
+from sklearn.isotonic import IsotonicRegression  # noqa: F401  (used by script 02)
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import average_precision_score, roc_auc_score
+from sklearn.model_selection import train_test_split
+from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import StandardScaler
+
+ROOT = Path(__file__).resolve().parents[1]
+CONFIG_DIR = ROOT / "config"
+RAW_DIR = ROOT / "data" / "raw"
+PROC_DIR = ROOT / "data" / "processed"
+RESULTS_DIR = ROOT / "results"
+ARTIFACT_DIR = ROOT / "artifacts"
+RESULTS_DIR.mkdir(exist_ok=True)
+
+
+# ---------------------------------------------------------------- config files
+def _norm(name):
+    return name.lower().replace(" ", "_").replace("-", "_")
+
+
+def load_yaml(filename):
+    """Load a config file, and give a clear message if the file name is slightly wrong."""
+    path = CONFIG_DIR / filename
+    if not path.exists():
+        found = sorted(p.name for p in CONFIG_DIR.glob("*")) if CONFIG_DIR.exists() else []
+        lines = [f"Could not find {path}", f"Files actually in {CONFIG_DIR}: {found}"]
+        close = [n for n in found if _norm(n) == _norm(filename)]
+        if close:
+            lines.append(f"Looks like a naming slip. Rename '{close[0]}' to exactly '{filename}'.")
+        raise SystemExit("\n".join(lines))
+    return yaml.safe_load(path.read_text(encoding="utf-8"))
+
+
+S = load_yaml("settings.yaml")
+RULES = load_yaml("clinical_rules.yaml")
+
+VITALS = S["features"]["vitals"]
+LABS = S["features"]["labs"]
+STATIC = S["features"]["static"]
+FEATURES = VITALS + LABS
+TREND_H = int(S["features"]["trend_hours"])
+LIMITS = {v: (RULES["variables"][v]["hard_min"], RULES["variables"][v]["hard_max"]) for v in VITALS}
+MAX_CHANGE = {v: RULES["variables"][v]["max_change_per_hour"] for v in VITALS}
+
+
+# ------------------------------------------------------------------- loading
+def load_table():
+    """Load the combined table made by scripts/01_explore.py."""
+    pq = PROC_DIR / "challenge2019.parquet"
+    cz = PROC_DIR / "challenge2019.csv.gz"
+    if pq.exists():
+        try:
+            return pd.read_parquet(pq)
+        except ImportError:
+            pass
+    if cz.exists():
+        return pd.read_csv(cz)
+    raise SystemExit("Processed table not found. Run scripts/01_explore.py first.")
+
+
+def apply_window(df):
+    """Keep each sepsis patient's first positive hour plus a few hours after it.
+
+    The dataset's label switches on about 6 hours before clinical onset and then stays on.
+    Scoring the later hours would be too easy, so we focus on the early-warning window.
+    """
+    hours = S["window"]["hours_kept_after_first_positive"]
+    if hours is None:
+        return df
+    first_pos = df[df["SepsisLabel"] == 1].groupby("patient_id")["hour"].min().rename("first_pos")
+    df = df.merge(first_pos, on="patient_id", how="left")
+    keep = df["first_pos"].isna() | (df["hour"] <= df["first_pos"] + hours)
+    return df[keep].drop(columns="first_pos").reset_index(drop=True)
+
+
+def assign_splits(df):
+    """Split PATIENTS (never rows) into train / val / test. Patients from external sets get 'external'."""
+    pat = df.groupby("patient_id").agg(ever=("SepsisLabel", "max"), hospital_set=("hospital_set", "first")).reset_index()
+    ext_sets = S["data"]["external_sets"]
+    main = pat[~pat["hospital_set"].isin(ext_sets)]
+    ext = pat[pat["hospital_set"].isin(ext_sets)]
+    seed = S["split"]["seed"]
+    held = S["split"]["val_fraction"] + S["split"]["test_fraction"]
+    train_p, rest_p = train_test_split(main, test_size=held, stratify=main["ever"], random_state=seed)
+    val_p, test_p = train_test_split(rest_p, test_size=S["split"]["test_fraction"] / held,
+                                     stratify=rest_p["ever"], random_state=seed)
+    assign = {}
+    for name, part in (("train", train_p), ("val", val_p), ("test", test_p), ("external", ext)):
+        for pid in part["patient_id"]:
+            assign[pid] = name
+    return assign
+
+
+# ------------------------------------------------------------------ features
+def featurize(raw, medians=None):
+    """Turn raw hourly rows into model inputs. Rows must be sorted by patient and hour.
+
+    For each variable we make: the carried-forward value, 'was it measured this hour',
+    'hours since it was last measured', and (vitals only) the change over the last few hours.
+    Anything still missing is filled with TRAIN medians, so nothing leaks from test data.
+    """
+    static_cols = [c for c in STATIC if c in raw.columns]
+    pid = raw["patient_id"]
+    grp = raw.groupby("patient_id")
+    new = {}
+    for c in FEATURES:
+        measured = raw[c].notna()
+        last_hour = raw["hour"].where(measured).groupby(pid).ffill()
+        ff = grp[c].ffill()
+        new[f"{c}_ffill"] = ff
+        new[f"{c}_measured"] = measured.astype("int8")
+        new[f"{c}_age_h"] = raw["hour"] - last_hour
+        if c in VITALS:
+            new[f"{c}_trend"] = ff - ff.groupby(pid).shift(TREND_H)
+    F = pd.concat([raw[static_cols].reset_index(drop=True), pd.DataFrame(new).reset_index(drop=True)], axis=1)
+    fill_cols = [f"{c}_ffill" for c in FEATURES] + static_cols
+    trend_cols = [f"{c}_trend" for c in VITALS]
+    age_cols = [f"{c}_age_h" for c in FEATURES]
+    if medians is None:
+        medians = F[fill_cols].median()
+    F[fill_cols] = F[fill_cols].fillna(medians).fillna(0)
+    F[trend_cols] = F[trend_cols].fillna(0)
+    F[age_cols] = F[age_cols].fillna(99)
+    cols = fill_cols + trend_cols + age_cols + [f"{c}_measured" for c in FEATURES]
+    return F[cols].astype("float32").values, medians
+
+
+class Experiment:
+    """Everything the scripts need: split data, features, labels, and (later) the main model."""
+
+    def __init__(self, parts, X, y, medians):
+        self.parts, self.X, self.y, self.medians = parts, X, y, medians
+        self.model = None
+        self.model_name = None
+        self.threshold = None
+
+    def score(self, raw):
+        X, _ = featurize(raw, self.medians)
+        return self.model.predict_proba(X)[:, 1]
+
+
+def prepare_data():
+    df = load_table().sort_values(["patient_id", "hour"]).reset_index(drop=True)
+    df = apply_window(df)
+    df["split"] = df["patient_id"].map(assign_splits(df))
+    parts = {n: df[df["split"] == n].reset_index(drop=True) for n in ("train", "val", "test", "external")
+             if (df["split"] == n).any()}
+    Xtr, medians = featurize(parts["train"])
+    X = {"train": Xtr}
+    for n, part in parts.items():
+        if n != "train":
+            X[n], _ = featurize(part, medians)
+    y = {n: part["SepsisLabel"].values for n, part in parts.items()}
+    print("Rows per split:", {n: f"{len(p):,}" for n, p in parts.items()})
+    return Experiment(parts, X, y, medians)
+
+
+# -------------------------------------------------------------------- models
+def make_models():
+    models = {"Logistic regression": make_pipeline(StandardScaler(), LogisticRegression(max_iter=2000))}
+    try:
+        from xgboost import XGBClassifier
+        models["XGBoost"] = XGBClassifier(**S["model"]["xgboost"], tree_method="hist", n_jobs=-1,
+                                          random_state=S["model"]["seed"])
+    except ImportError:
+        print("(xgboost not installed, using logistic regression only)")
+    return models
+
+
+def get_main_model(exp):
+    """Train (or load from artifacts/) the model used by scripts 03 and 04. Delete artifacts/ to retrain."""
+    import joblib
+    models = make_models()
+    name = "XGBoost" if "XGBoost" in models else "Logistic regression"
+    key = hashlib.md5(json.dumps({"S": S, "name": name, "n": exp.X["train"].shape}, sort_keys=True,
+                                 default=str).encode()).hexdigest()[:10]
+    path = ARTIFACT_DIR / f"main_model_{key}.joblib"
+    if path.exists():
+        model = joblib.load(path)
+        print(f"Loaded saved {name} model ({path.name})")
+    else:
+        print(f"Training {name} on clean data ...")
+        model = models[name]
+        model.fit(exp.X["train"], exp.y["train"])
+        ARTIFACT_DIR.mkdir(exist_ok=True)
+        joblib.dump(model, path)
+    exp.model, exp.model_name = model, name
+    p_val = model.predict_proba(exp.X["val"])[:, 1]
+    exp.threshold = float(np.quantile(p_val[exp.y["val"] == 0], S["model"]["target_specificity"]))
+    return exp
+
+
+# ------------------------------------------------------------------- metrics
+def evaluate(p, y, thr, alerted_clean=None):
+    out = {
+        "AUROC": roc_auc_score(y, p),
+        "AUPRC": average_precision_score(y, p),
+        "sensitivity": float((p[y == 1] >= thr).mean()),
+        "specificity": float((p[y == 0] < thr).mean()),
+    }
+    if alerted_clean is not None:
+        out["alerts_lost"] = float((p[alerted_clean] < thr).mean()) if alerted_clean.any() else np.nan
+    return out
+
+
+def bootstrap_ci(p, y, patient_ids, n_boot=None, seed=0):
+    """95% interval for AUROC and AUPRC, by resampling whole PATIENTS."""
+    n_boot = n_boot or S["evaluation"]["n_bootstrap"]
+    idx = list(pd.Series(np.arange(len(p))).groupby(np.asarray(patient_ids)).indices.values())
+    rng = np.random.default_rng(seed)
+    roc, prc = [], []
+    for _ in range(n_boot):
+        rows = np.concatenate([idx[i] for i in rng.integers(0, len(idx), len(idx))])
+        if y[rows].min() == y[rows].max():
+            continue
+        roc.append(roc_auc_score(y[rows], p[rows]))
+        prc.append(average_precision_score(y[rows], p[rows]))
+    return {"AUROC_lo": np.percentile(roc, 2.5), "AUROC_hi": np.percentile(roc, 97.5),
+            "AUPRC_lo": np.percentile(prc, 2.5), "AUPRC_hi": np.percentile(prc, 97.5)}
+
+
+def sens_at_spec(p_val, y_val, p_test, y_test, spec):
+    """Pick the threshold on validation data, then measure the test set with it."""
+    thr = np.quantile(p_val[y_val == 0], spec)
+    return float((p_test[y_test == 1] >= thr).mean()), float((p_test[y_test == 0] < thr).mean())
+
+
+# ---------------------------------------------------------------- corruption
+def corrupt_accidental(raw, kind, rate, rng):
+    """Ordinary mistakes: decimal_shift (off by 10x), frozen (stuck sensor), drift (slow creep up to 10%)."""
+    out = raw.copy()
+    if kind == "decimal_shift":
+        for c in VITALS:
+            hit = out[c].notna().values & (rng.random(len(out)) < rate)
+            factor = np.where(rng.random(hit.sum()) < 0.5, 10.0, 0.1)
+            out.loc[hit, c] = out.loc[hit, c].values * factor
+        return out
+    slices = raw.groupby("patient_id").indices
+    for rows_idx in slices.values():
+        if rng.random() >= rate:
+            continue
+        c = VITALS[rng.integers(len(VITALS))]
+        col = out.columns.get_loc(c)
+        vals = out.iloc[rows_idx, col].values.copy()
+        measured = ~np.isnan(vals)
+        if measured.sum() < 3:
+            continue
+        if kind == "frozen":
+            start = rng.integers(0, len(vals))
+            window = np.zeros(len(vals), bool)
+            window[start:start + rng.integers(6, 25)] = True
+            if not np.isnan(vals[start]):
+                vals[window & measured] = vals[start]
+        elif kind == "drift":
+            sign = rng.choice([-1.0, 1.0])
+            ramp = np.minimum(1.0, np.arange(len(vals)) / 12.0)
+            vals = np.where(measured, vals * (1 + sign * 0.10 * ramp), vals)
+        out.iloc[rows_idx, col] = vals
+    return out
+
+
+def nudge(raw, col, amount, signs, mask=None):
+    """Change every measured value of one vital by up to `amount` (a fraction), clipped to its limits."""
+    out = raw.copy()
+    m = out[col].notna().values
+    if mask is not None:
+        m = m & mask
+    lo, hi = LIMITS[col]
+    new = out.loc[m, col].values + signs[m] * amount * np.abs(out.loc[m, col].values)
+    out.loc[m, col] = np.clip(new, lo, hi)
+    return out
+
+
+def best_directions(raw, score_fn, probe_eps):
+    """For each vital and measurement, which direction (+1 or -1) makes the model see a healthier patient."""
+    best = {}
+    for c in VITALS:
+        up = score_fn(nudge(raw, c, probe_eps, np.ones(len(raw))))
+        down = score_fn(nudge(raw, c, probe_eps, -np.ones(len(raw))))
+        best[c] = np.where(down < up, -1.0, 1.0)
+    return best
+
+
+def run_attack(raw, eps, signs, target_rows):
+    """Tier 1 attacker: nudge every vital by at most eps, only for the targeted rows."""
+    attacked = raw
+    for c in VITALS:
+        attacked = nudge(attacked, c, eps, signs[c], mask=target_rows)
+    return attacked
+
+
+def changed_rows(raw, clean):
+    """True for rows where any vital differs from the clean data."""
+    diff = np.zeros(len(raw), bool)
+    for c in VITALS:
+        a, b = raw[c].values, clean[c].values
+        diff |= ~((a == b) | (np.isnan(a) & np.isnan(b)))
+    return diff
