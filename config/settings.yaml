@@ -1,0 +1,47 @@
+# ============================================================================
+# Aegis technical settings.  Change numbers HERE, not inside the scripts.
+# Clinical limits live in clinical_rules.yaml (Hamza's file). This file is for
+# technical choices. Keep the file name exactly: settings.yaml
+# ============================================================================
+
+data:
+  train_sets: ["training_setA"]      # hospital set used for training, validation and test
+  external_sets: ["training_setB"]   # different hospital set, used only as an outside check (optional)
+
+features:
+  vitals: [HR, O2Sat, Temp, SBP, MAP, DBP, Resp]
+  labs: [Lactate, WBC, Creatinine, Platelets]       # sparse, used with carry-forward
+  static: [Age, Gender, HospAdmTime, ICULOS, Unit1, Unit2]
+  trend_hours: 6                                    # "how much did this vital change over the last N hours"
+
+window:
+  hours_kept_after_first_positive: 6                # early-warning window. Use null to keep every row
+
+split:
+  val_fraction: 0.15
+  test_fraction: 0.15
+  seed: 42
+
+model:
+  target_specificity: 0.90                          # alert threshold: 9 in 10 healthy rows stay quiet
+  seed: 42
+  xgboost:
+    n_estimators: 300
+    max_depth: 5
+    learning_rate: 0.1
+    subsample: 0.8
+    colsample_bytree: 0.8
+
+evaluation:
+  n_bootstrap: 200                                  # resamples of patients for confidence intervals
+
+accidental:                                         # script 03 and 04
+  rates: [0.01, 0.05, 0.10, 0.20]
+  seeds: [1, 2, 3]
+
+attack:                                             # Tier 1 attacker
+  eps: [0.01, 0.02, 0.05, 0.10, 0.20]               # largest allowed change, as a fraction of each value
+  probe_eps: 0.05                                   # size of the test nudge used to pick directions
+
+detection:                                          # script 04
+  consistency_false_alarm_rate: 0.01                # share of clean rows the consistency check may flag
