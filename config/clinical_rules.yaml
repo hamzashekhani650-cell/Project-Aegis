@@ -1,0 +1,176 @@
+# ============================================================================
+# Project Aegis: clinical rules file
+# Path in repo: config/clinical_rules.yaml
+# Owner: Hamza (clinical lead)
+#
+# STATUS: DRAFT v0.3. NOT YET CLINICALLY REVIEWED.
+#
+# v0.3: the scripts now read this file directly. Keep the file name exactly:
+#       clinical_rules.yaml (underscore, no spaces).
+#   hard_min / hard_max      used by the RANGE check, by the Tier 1 attacker (it never goes
+#                            outside these limits) and by script 01 to compare with real data
+#   max_change_per_hour      used by the VELOCITY check in script 04
+#   Only the vitals are used by scripts 03 and 04. Labs stay here for later work.
+#
+# v0.2 changes (after checking against PhysioNet/CinC Challenge 2019, set A,
+# 20,336 patients, 790,215 patient-hours):
+#   - Lactate: the data is in mmol/L, not mg/dL. Unit, limits, one cross-rule and
+#     one error example were corrected.
+#   - Widened because the extreme values are physiologically possible:
+#     WBC (leukemia), Platelets, Phosphate (low end), Alkaline phosphatase, PTT (low end).
+#   - Deliberately NOT widened: O2Sat < 30, Temp < 25, MAP > 220, DBP > 200,
+#     FiO2 < 0.21 or > 1.0, Potassium > 9, Hgb > 25, HCO3 < 3, BaseExcess > 40,
+#     Creatinine > 25. The violations look like real recording errors, which is
+#     exactly what the integrity layer should catch.
+#   - EtCO2 is 100% missing in set A. Ignore it.
+#   - Several variables stop at suspiciously round extremes (HR 20/280, MAP 20/300,
+#     PaCO2 10/100, PTT 150). The dataset may have been capped. Check the dataset page.
+#
+# What this file is for
+#   The integrity layer reads this file to decide what counts as an impossible
+#   or suspicious value. It also defines the accidental-error types used for
+#   corruption track A. Keeping the rules here (not in code) means the code has
+#   no dataset-specific numbers and the clinical logic can be reviewed on its own.
+#
+# How to finish it (do these before any experiment)
+#   1. Check every unit against the dataset's own data dictionary.
+#   2. Compare each hard_min / hard_max with the data's 0.1th and 99.9th
+#      percentiles. Hard limits should sit OUTSIDE almost all real values.
+#   3. Have a clinician (supervisor, senior trainee, or ICU nurse) review it.
+#   4. Fill in the `source` field for each rule, or mark it `judgement`.
+#
+# Terms
+#   hard_min / hard_max      physiologically implausible beyond this
+#   max_change_per_hour      a bigger change within one hour gets flagged for review
+#   severity: hard           almost certainly an error
+#   severity: review         unusual, a human or the model should look
+#
+# This file is for research only and is not clinical guidance.
+# ============================================================================
+
+meta:
+  version: "0.3-draft"
+  reviewed_by: null
+  review_date: null
+  target_dataset: "PhysioNet/Computing in Cardiology Challenge 2019 (column names and units)"
+  unit_check_needed: true
+
+# ----------------------------------------------------------------------------
+# 1. Single-variable limits
+#    Units are my best recollection of the Challenge 2019 data dictionary.
+#    Verify before use, especially lactate, magnesium and the WBC/platelet scale.
+# ----------------------------------------------------------------------------
+variables:
+  # --- Vital signs ---
+  HR:        {unit: "beats/min",  hard_min: 20,   hard_max: 300,  max_change_per_hour: 80,  source: judgement}
+  O2Sat:     {unit: "%",          hard_min: 30,   hard_max: 100,  max_change_per_hour: 30,  source: judgement}
+  Temp:      {unit: "deg C",      hard_min: 25,   hard_max: 44,   max_change_per_hour: 3.0, source: judgement}
+  SBP:       {unit: "mmHg",       hard_min: 30,   hard_max: 300,  max_change_per_hour: 100, source: judgement}
+  MAP:       {unit: "mmHg",       hard_min: 20,   hard_max: 220,  max_change_per_hour: 70,  source: judgement}
+  DBP:       {unit: "mmHg",       hard_min: 10,   hard_max: 200,  max_change_per_hour: 70,  source: judgement}
+  Resp:      {unit: "breaths/min", hard_min: 2,    hard_max: 80,   max_change_per_hour: 30,  source: judgement}
+  EtCO2:     {unit: "mmHg",       hard_min: 5,    hard_max: 100,  max_change_per_hour: 40,  source: judgement}
+
+  # --- Blood gas and acid-base ---
+  pH:        {unit: "pH",         hard_min: 6.5,  hard_max: 7.8,  max_change_per_hour: 0.4, source: judgement}
+  PaCO2:     {unit: "mmHg",       hard_min: 10,   hard_max: 150,  max_change_per_hour: 50,  source: judgement}
+  SaO2:      {unit: "%",          hard_min: 30,   hard_max: 100,  max_change_per_hour: 30,  source: judgement}
+  HCO3:      {unit: "mmol/L",     hard_min: 3,    hard_max: 60,   max_change_per_hour: 15,  source: judgement}
+  BaseExcess: {unit: "mmol/L",    hard_min: -40,  hard_max: 40,   max_change_per_hour: 15,  source: judgement}
+  FiO2:      {unit: "fraction",   hard_min: 0.21, hard_max: 1.0,  max_change_per_hour: 0.6, source: judgement}
+
+  # --- Labs ---
+  Lactate:   {unit: "mmol/L",     hard_min: 0.1,  hard_max: 35,   max_change_per_hour: 10,  source: data_checked, note: "Data median range and minimum (0.2) show mmol/L, not mg/dL. 1 mmol/L is about 9 mg/dL."}
+  WBC:       {unit: "x10^3/uL",   hard_min: 0.1,  hard_max: 500,  max_change_per_hour: 40,  source: judgement}
+  Platelets: {unit: "x10^3/uL",   hard_min: 1,    hard_max: 2000, max_change_per_hour: 200, source: judgement}
+  Hgb:       {unit: "g/dL",       hard_min: 2,    hard_max: 25,   max_change_per_hour: 4,   source: judgement}
+  Hct:       {unit: "%",          hard_min: 6,    hard_max: 70,   max_change_per_hour: 12,  source: judgement}
+  Creatinine: {unit: "mg/dL",     hard_min: 0.1,  hard_max: 25,   max_change_per_hour: 2.0, source: judgement}
+  BUN:       {unit: "mg/dL",      hard_min: 1,    hard_max: 250,  max_change_per_hour: 30,  source: judgement}
+  Glucose:   {unit: "mg/dL",      hard_min: 10,   hard_max: 1500, max_change_per_hour: 300, source: judgement}
+  Potassium: {unit: "mmol/L",     hard_min: 1.5,  hard_max: 9,    max_change_per_hour: 2.0, source: judgement}
+  Chloride:  {unit: "mmol/L",     hard_min: 60,   hard_max: 150,  max_change_per_hour: 15,  source: judgement}
+  Calcium:   {unit: "mg/dL",      hard_min: 3,    hard_max: 20,   max_change_per_hour: 3,   source: judgement}
+  Phosphate: {unit: "mg/dL",      hard_min: 0.2,  hard_max: 20,   max_change_per_hour: 4,   source: judgement}
+  Magnesium: {unit: "check unit", hard_min: null, hard_max: null, max_change_per_hour: null, source: judgement, note: "Unit unclear in the dictionary. Set limits after checking."}
+  Bilirubin_total:  {unit: "mg/dL", hard_min: 0.1, hard_max: 80,  max_change_per_hour: 10,  source: judgement}
+  Bilirubin_direct: {unit: "mg/dL", hard_min: 0.1, hard_max: 60,  max_change_per_hour: 10,  source: judgement}
+  AST:       {unit: "IU/L",       hard_min: 1,    hard_max: 20000, max_change_per_hour: 3000, source: judgement}
+  Alkalinephos: {unit: "IU/L",    hard_min: 5,    hard_max: 5000, max_change_per_hour: 500, source: judgement}
+  TroponinI: {unit: "ng/mL",      hard_min: 0,    hard_max: 500,  max_change_per_hour: 200, source: judgement}
+  PTT:       {unit: "seconds",    hard_min: 10,   hard_max: 250,  max_change_per_hour: 100, source: judgement}
+  Fibrinogen: {unit: "mg/dL",     hard_min: 20,   hard_max: 1500, max_change_per_hour: 300, source: judgement}
+
+  # --- Static ---
+  Age:       {unit: "years",      hard_min: 18,   hard_max: 110,  max_change_per_hour: 0,   source: judgement}
+
+# ----------------------------------------------------------------------------
+# 2. Cross-variable rules
+#    Formulas are descriptions for Friend B to implement. They are not executed.
+# ----------------------------------------------------------------------------
+cross_rules:
+  - id: BP_ORDER
+    description: "Systolic must exceed mean pressure, and mean must exceed diastolic."
+    check: "SBP > MAP > DBP"
+    severity: hard
+
+  - id: MAP_FORMULA
+    description: "Mean pressure should roughly match the standard estimate. Allow slack because the three values may come from different devices."
+    check: "abs(MAP - (SBP + 2*DBP)/3) <= 15"
+    severity: review
+
+  - id: SHOCK_INDEX_EXTREME
+    description: "Shock index (heart rate divided by systolic pressure) outside this band is rare."
+    check: "0.2 <= HR/SBP <= 3.0"
+    severity: review
+
+  - id: ACID_BASE_CONSISTENCY
+    description: "pH, bicarbonate and PaCO2 are linked by the Henderson-Hasselbalch equation. Large disagreement suggests one value is wrong."
+    check: "abs(pH - (6.1 + log10(HCO3 / (0.03 * PaCO2)))) <= 0.15"
+    severity: review
+
+  - id: HGB_HCT_RULE_OF_THREE
+    description: "Hematocrit is usually about three times hemoglobin."
+    check: "abs(Hct - 3*Hgb) <= 6"
+    severity: review
+
+  - id: SAT_AGREEMENT
+    description: "Pulse-oximeter and blood-gas oxygen saturation should agree closely."
+    check: "abs(O2Sat - SaO2) <= 10"
+    severity: review
+
+  - id: BILIRUBIN_ORDER
+    description: "Direct bilirubin cannot exceed total bilirubin."
+    check: "Bilirubin_direct <= Bilirubin_total"
+    severity: hard
+
+  - id: HIGH_LACTATE_NORMAL_HEMODYNAMICS
+    description: "Very high lactate with normal heart rate and normal blood pressure is unusual but possible (for example liver failure). Flag for review only. Threshold is 4 mmol/L."
+    check: "NOT (Lactate > 4 AND HR < 100 AND MAP > 70)"
+    severity: review
+
+# ----------------------------------------------------------------------------
+# 3. Accidental error types (corruption track A)
+#    Used to simulate realistic mistakes, not attacks.
+# ----------------------------------------------------------------------------
+accidental_errors:
+  unit_scaling:
+    description: "Value recorded in a different unit and not converted."
+    examples:
+      - {variable: Temp,       mistake: "Fahrenheit recorded as Celsius", transform: "value * 9/5 + 32"}
+      - {variable: Creatinine, mistake: "umol/L recorded as mg/dL",       transform: "value * 88.4"}
+      - {variable: Glucose,    mistake: "mmol/L recorded as mg/dL",       transform: "value / 18"}
+      - {variable: Lactate,    mistake: "mg/dL value entered as mmol/L", transform: "value * 9.01"}
+      - {variable: Hgb,        mistake: "g/L recorded as g/dL",           transform: "value * 10"}
+  decimal_shift:
+    description: "Decimal point in the wrong place."
+    transform: "value * 10 or value / 10"
+  frozen_value:
+    description: "Last observation carried forward: the same value repeated for many hours."
+    parameters: {min_hours: 6, max_hours: 24}
+  sensor_drift:
+    description: "Slow bias that grows over hours."
+    parameters: {max_drift_fraction: 0.10, over_hours: 12}
+  missing_then_imputed:
+    description: "Value missing, then filled with a default or an average."
+    parameters: {fill_with: "population_median"}
