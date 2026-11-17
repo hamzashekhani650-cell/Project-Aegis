@@ -299,13 +299,18 @@ def corrupt_accidental(raw, kind, rate, rng):
 
 
 def nudge(raw, col, amount, signs, mask=None):
-    """Change every measured value of one vital by up to `amount` (a fraction), clipped to its limits."""
+    """Change measured values of one vital by up to `amount` (a fraction), clipped to its limits.
+
+    amount: one number, or one number per row. signs: +1 / -1 per row; 0 leaves that row untouched.
+    """
     out = raw.copy()
-    m = out[col].notna().values
+    signs = np.asarray(signs, dtype=float)
+    m = out[col].notna().values & (signs != 0)
     if mask is not None:
         m = m & mask
     lo, hi = LIMITS[col]
-    new = out.loc[m, col].values + signs[m] * amount * np.abs(out.loc[m, col].values)
+    amt = np.asarray(amount, dtype=float)[m] if np.ndim(amount) else amount
+    new = out.loc[m, col].values + signs[m] * amt * np.abs(out.loc[m, col].values)
     out.loc[m, col] = np.clip(new, lo, hi)
     return out
 
@@ -334,19 +339,80 @@ def best_directions(raw, score_fn, eps, target=None):
     return full
 
 
+def _apply_signs(sub, eps, signs, skip=None):
+    out = sub
+    for c in VITALS:
+        if c != skip:
+            out = nudge(out, c, eps, signs[c])
+    return out
+
+
+def refined_directions(exp, raw, eps, target, rounds=2):
+    """Stronger Tier 1 attacker (v3). It can query the model freely and knows the alert threshold.
+
+    For every vital and measurement it may push the value up, push it down, or leave it alone.
+    It tries three strategies, keeps the one that removes more alerts, then refines it:
+      greedy   the old attacker: always push every value up or down, whichever lowers the risk
+      row      the same, but a value may also be left alone if both directions raise the risk
+      patient  each patient gets one consistent direction per vital (a smooth bias, which looks less jumpy)
+      refine   (2 rounds) re-chooses one vital at a time while all the OTHER vitals are already attacked,
+               and keeps a change only if it removes more alerts
+    Because it picks the best of a few options using the test labels and threshold, treat it as a worst case.
+    """
+    sub = raw[target].reset_index(drop=True)
+    y, pid, thr = sub["SepsisLabel"].values, sub["patient_id"].values, exp.threshold
+    pos = y == 1
+    ones = np.ones(len(sub))
+    p0 = exp.score(sub)
+
+    def objective(signs):                      # lower is better for the attacker
+        p = exp.score(_apply_signs(sub, eps, signs))
+        return (float((p[pos] >= thr).mean()) if pos.any() else 0.0, float(p[pos].mean()) if pos.any() else 0.0)
+
+    def pick(up, down, base):
+        best = np.minimum(up, down)
+        return np.where(best < base, np.where(down < up, -1.0, 1.0), 0.0)
+
+    row, patient, greedy = {}, {}, {}
+    base_m = pd.Series(p0).groupby(pid).transform("mean").values
+    for c in VITALS:
+        up, down = exp.score(nudge(sub, c, eps, ones)), exp.score(nudge(sub, c, eps, -ones))
+        row[c] = pick(up, down, p0)
+        greedy[c] = np.where(down < up, -1.0, 1.0)
+        patient[c] = pick(pd.Series(up).groupby(pid).transform("mean").values,
+                          pd.Series(down).groupby(pid).transform("mean").values, base_m)
+    cands = {"row": (objective(row), row), "patient": (objective(patient), patient),
+             "greedy": (objective(greedy), greedy)}
+    best_obj, signs = min((v for v in cands.values()), key=lambda t: t[0])
+    signs = {c: v.copy() for c, v in signs.items()}
+    for _ in range(rounds):
+        for c in VITALS:
+            others = _apply_signs(sub, eps, signs, skip=c)
+            base = exp.score(others)
+            trial = dict(signs)
+            trial[c] = pick(exp.score(nudge(others, c, eps, ones)), exp.score(nudge(others, c, eps, -ones)), base)
+            obj = objective(trial)
+            if obj < best_obj:
+                signs, best_obj = trial, obj
+    full = {c: np.zeros(len(raw)) for c in VITALS}
+    for c in VITALS:
+        full[c][target] = signs[c]
+    return full
+
+
 def attack_signs(exp, eps, part="test", raw=None):
-    """Directions for the Tier 1 attacker at size eps. Saved in artifacts/ so later scripts reuse them.
+    """Directions for the (stronger, v3) Tier 1 attacker at size eps. Saved in artifacts/ for reuse.
 
     part: which data the attacker works on ('test' or 'external'). Pass `raw` if that data is a subset.
     """
     raw = exp.parts[part] if raw is None else raw
     tag = "" if part == "test" else f"{part}_{len(raw)}_"
-    path = ARTIFACT_DIR / f"signs_{exp.model_key}_{tag}{eps}.npz"
+    path = ARTIFACT_DIR / f"signs3_{exp.model_key}_{tag}{eps}.npz"
     if path.exists():
         z = np.load(path)
         if all(c in z and len(z[c]) == len(raw) for c in VITALS):
             return {c: z[c] for c in VITALS}
-    signs = best_directions(raw, exp.score, eps, target_rows(raw))
+    signs = refined_directions(exp, raw, eps, target_rows(raw))
     ARTIFACT_DIR.mkdir(exist_ok=True)
     np.savez(path, **signs)
     return signs
@@ -364,6 +430,57 @@ def run_attack(raw, eps, signs, target):
     for c in VITALS:
         attacked = nudge(attacked, c, eps, signs[c], mask=target)
     return attacked
+
+
+def run_attack_tier2(raw, eps, signs, target, det, rounds=5):
+    """Tier 2 attacker: the Tier 1 changes, repaired until the integrity checks stay quiet.
+
+    It knows how the defense works (worst case). Two repairs:
+      1. mean pressure is re-derived from the nudged systolic and diastolic values, so the blood-pressure
+         formula and order checks still agree with each other
+      2. any row the detector newly flags (and the 3 rows before it, which feed the carried-forward
+         values) has its change halved, again and again, and finally dropped
+    Returns (attacked data, share of the Tier 1 change that survived on average).
+    The repair is simple, so a cleverer evader could keep more damage: treat the damage as a lower bound.
+    Note it is built against the SAME checks it is later measured against, so by design the checks cannot see it.
+    """
+    sub = raw[target].reset_index(drop=True)
+    pid = sub["patient_id"].values
+    s = {c: np.asarray(signs[c])[target] for c in VITALS}
+    clean_any = det.detect(sub)["any"]
+    both = sub[BP].notna().all(axis=1).values
+    scale = np.ones(len(sub))
+
+    def build(sc):
+        att = sub
+        for c in VITALS:
+            if c != "MAP":
+                att = nudge(att, c, eps * sc, s[c])
+        d = (att["SBP"].values - sub["SBP"].values + 2 * (att["DBP"].values - sub["DBP"].values)) / 3
+        new_map = np.clip(sub["MAP"].values + d, *LIMITS["MAP"])
+        att = att.copy()
+        att.loc[both, "MAP"] = new_map[both]
+        return att
+
+    def spread(bad):
+        b = pd.Series(bad)
+        out = b.copy()
+        for k in (1, 2, 3):
+            out |= b.groupby(pid).shift(-k).fillna(False).astype(bool)
+        return out.values
+
+    att = build(scale)
+    for r in range(rounds + 1):
+        bad = det.detect(att)["any"] & ~clean_any
+        if not bad.any():
+            break
+        sp = spread(bad)
+        scale[sp] = 0.0 if r == rounds else scale[sp] * 0.5
+        att = build(scale)
+    full = raw.copy()
+    cols = [full.columns.get_loc(c) for c in VITALS]
+    full.iloc[np.flatnonzero(target), cols] = att[VITALS].values
+    return full, float(scale.mean())
 
 
 def changed_rows(raw, clean):
