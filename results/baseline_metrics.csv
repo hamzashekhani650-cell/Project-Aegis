@@ -1,3 +1,0 @@
-model,test_positive_rate,AUROC,AUROC_95%,AUPRC,AUPRC_95%,Brier_raw,Brier_calibrated,Brier_if_always_guess_base_rate,sens@spec85,actual_spec85,sens@spec90,actual_spec90
-Logistic regression,0.0159,0.7811,0.758 to 0.803,0.0609,0.052 to 0.083,0.01567,0.0153,0.01565,0.544,0.848,0.454,0.897
-XGBoost,0.0159,0.8144,0.792 to 0.838,0.0779,0.067 to 0.100,0.01582,0.01509,0.01565,0.608,0.848,0.507,0.898
