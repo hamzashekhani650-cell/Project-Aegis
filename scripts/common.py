@@ -334,15 +334,19 @@ def best_directions(raw, score_fn, eps, target=None):
     return full
 
 
-def attack_signs(exp, eps):
-    """Directions for the Tier 1 attacker at size eps. Saved in artifacts/ so scripts 03 and 04 share them."""
-    test_raw = exp.parts["test"]
-    path = ARTIFACT_DIR / f"signs_{exp.model_key}_{eps}.npz"
+def attack_signs(exp, eps, part="test", raw=None):
+    """Directions for the Tier 1 attacker at size eps. Saved in artifacts/ so later scripts reuse them.
+
+    part: which data the attacker works on ('test' or 'external'). Pass `raw` if that data is a subset.
+    """
+    raw = exp.parts[part] if raw is None else raw
+    tag = "" if part == "test" else f"{part}_{len(raw)}_"
+    path = ARTIFACT_DIR / f"signs_{exp.model_key}_{tag}{eps}.npz"
     if path.exists():
         z = np.load(path)
-        if all(c in z and len(z[c]) == len(test_raw) for c in VITALS):
+        if all(c in z and len(z[c]) == len(raw) for c in VITALS):
             return {c: z[c] for c in VITALS}
-    signs = best_directions(test_raw, exp.score, eps, target_rows(test_raw))
+    signs = best_directions(raw, exp.score, eps, target_rows(raw))
     ARTIFACT_DIR.mkdir(exist_ok=True)
     np.savez(path, **signs)
     return signs
@@ -369,3 +373,134 @@ def changed_rows(raw, clean):
         a, b = raw[c].values, clean[c].values
         diff |= ~((a == b) | (np.isnan(a) & np.isnan(b)))
     return diff
+
+
+# ----------------------------------------------------------------- detection
+BP = ["SBP", "MAP", "DBP"]
+
+
+def run_position(raw, col):
+    """For each measured reading: how many readings in a row (in this patient) had exactly this value."""
+    s = raw[col].dropna()
+    pid_s = raw.loc[s.index, "patient_id"]
+    same = s == s.groupby(pid_s).shift(1)
+    run_id = (~same).cumsum()
+    return s.groupby(run_id).cumcount() + 1
+
+
+class Detector:
+    """The integrity checks. Every alarm line is learned from CLEAN train / validation data only.
+
+      range, velocity   from clinical_rules.yaml
+      consistency       Mahalanobis distance of the combination of vitals
+      flatline          same value repeated too many readings in a row (frozen sensor)
+      bp_order          systolic above mean above diastolic, with a small tolerance learned from clean data
+      bp_formula        mean pressure close to (SBP + 2*DBP)/3
+      any               at least one of the above
+    On top of the row flags, `window_alert` raises a patient-level alert when at least k rows were
+    flagged within the last w hours. That cuts natural false alarms a lot.
+    """
+
+    def __init__(self, train, val):
+        D = S.get("detection", {})
+        self.fa = D.get("consistency_false_alarm_rate", 0.01)
+        self.flat_min = int(D.get("flatline_min_readings", 6))
+        self.window = int(D.get("alert_window_hours", 6))
+        self.k = int(D.get("alert_min_flags", 3))
+        self.ks = sorted({1, 2, 3, 4, 6, self.k})
+        ff = train.groupby("patient_id")[VITALS].ffill()
+        self.vit_median = ff.median()
+        X = ff.fillna(self.vit_median).values
+        self.mu = X.mean(axis=0)
+        self.inv_cov = np.linalg.pinv(np.cov(X.T) + 1e-6 * np.eye(len(VITALS)))
+        self.dist_thr = float(np.quantile(self.distance(val), 1 - self.fa))
+        self.flat_n = {c: int(max(self.flat_min, np.ceil(np.quantile(run_position(train, c), 0.999)) + 1))
+                       for c in VITALS}
+        self.bp_thr = float(np.nanquantile(np.abs(self._bp_residual(val)), 1 - self.fa))
+        v = self._bp_violation(val)
+        self.bp_tol = float(max(0.0, np.nanquantile(v, 1 - self.fa))) if np.isfinite(v).any() else 0.0
+
+    def describe(self):
+        print(f"Consistency alarm line (clean validation data): {self.dist_thr:.2f}")
+        print(f"Blood-pressure formula gap allowed: {self.bp_thr:.2f} mmHg")
+        print(f"Blood-pressure order tolerance (how far a value may be out of order): {self.bp_tol:.2f} mmHg")
+        print(f"Flatline: this many identical readings in a row count as frozen: {self.flat_n}")
+        print(f"Alert rule: at least {self.k} flagged rows within {self.window} hours")
+
+    # ---- individual checks
+    def distance(self, raw):
+        X = raw.groupby("patient_id")[VITALS].ffill().fillna(self.vit_median).values
+        d = X - self.mu
+        return np.einsum("ij,jk,ik->i", d, self.inv_cov, d)
+
+    def _bp_residual(self, raw):
+        f = raw.groupby("patient_id")[BP].ffill()
+        return (f["MAP"] - (f["SBP"] + 2 * f["DBP"]) / 3).values
+
+    def _bp_violation(self, raw):
+        """How far the three blood pressures are out of order (positive = out of order). NaN if incomplete."""
+        f = raw.groupby("patient_id")[BP].ffill()
+        v = np.maximum(f["MAP"] - f["SBP"], f["DBP"] - f["MAP"]).values
+        return np.where(f.notna().all(axis=1).values, v, np.nan)
+
+    def range_flags(self, raw):
+        flag = np.zeros(len(raw), bool)
+        for c in VITALS:
+            lo, hi = LIMITS[c]
+            flag |= ((raw[c] < lo) | (raw[c] > hi)).values
+        return flag
+
+    def velocity_flags(self, raw):
+        flag = np.zeros(len(raw), bool)
+        pid = raw["patient_id"]
+        for c in VITALS:
+            measured = raw[c].notna()
+            prev_val = raw[c].groupby(pid).shift(1).groupby(pid).ffill()
+            prev_hr = raw["hour"].where(measured).groupby(pid).shift(1).groupby(pid).ffill()
+            rate = (raw[c] - prev_val).abs() / (raw["hour"] - prev_hr).clip(lower=1)
+            flag |= (measured & (rate > MAX_CHANGE[c])).values
+        return flag
+
+    def flatline_flags(self, raw):
+        flag = np.zeros(len(raw), bool)
+        for c in VITALS:
+            pos = run_position(raw, c)
+            flag[pos[pos >= self.flat_n[c]].index.values] = True
+        return flag
+
+    def detect(self, raw):
+        v = self._bp_violation(raw)
+        f = {"range": self.range_flags(raw), "velocity": self.velocity_flags(raw),
+             "consistency": self.distance(raw) > self.dist_thr, "flatline": self.flatline_flags(raw),
+             "bp_order": np.nan_to_num(v, nan=-1.0) > self.bp_tol,
+             "bp_formula": np.abs(self._bp_residual(raw)) > self.bp_thr}   # NaN compares as False
+        f["any"] = np.logical_or.reduce(list(f.values()))
+        return f
+
+    # ---- patient-level alert rule
+    def window_alert(self, flag, pids, k=None, w=None):
+        """True from the hour a patient has at least k flagged rows within the last w hours."""
+        k, w = k or self.k, w or self.window
+        pids = np.asarray(pids)
+        c = pd.Series(np.asarray(flag).astype(np.int32)).groupby(pids).cumsum()
+        prev = c.groupby(pids).shift(w).fillna(0)
+        return ((c - prev) >= k).values
+
+    def report(self, raw, clean_raw, clean_flags=None):
+        """Detection rates for corrupted data. Also the same patients' alert rate on their CLEAN data."""
+        changed = changed_rows(raw, clean_raw)
+        pid = raw["patient_id"].values
+        flags = self.detect(raw)
+        clean_flags = clean_flags if clean_flags is not None else self.detect(clean_raw)
+        out = {}
+        changed_pat = pd.Series(changed).groupby(pid).any()
+        for name, f in flags.items():
+            out[f"row_detection_{name}"] = float(f[changed].mean()) if changed.any() else np.nan
+            flagged_pat = pd.Series(f).groupby(pid).any()
+            out[f"patient_detection_{name}"] = float(flagged_pat[changed_pat].mean()) if changed_pat.any() else np.nan
+        for k in self.ks:
+            a = pd.Series(self.window_alert(flags["any"], pid, k)).groupby(pid).any()
+            b = pd.Series(self.window_alert(clean_flags["any"], pid, k)).groupby(pid).any()
+            out[f"patient_alert_k{k}"] = float(a[changed_pat].mean()) if changed_pat.any() else np.nan
+            out[f"patient_alert_clean_k{k}"] = float(b[changed_pat].mean()) if changed_pat.any() else np.nan
+        return out
