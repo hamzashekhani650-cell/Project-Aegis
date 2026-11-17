@@ -147,6 +147,7 @@ class Experiment:
         self.parts, self.X, self.y, self.medians = parts, X, y, medians
         self.model = None
         self.model_name = None
+        self.model_key = None
         self.threshold = None
 
     def score(self, raw):
@@ -189,6 +190,7 @@ def get_main_model(exp):
     name = "XGBoost" if "XGBoost" in models else "Logistic regression"
     key = hashlib.md5(json.dumps({"S": S, "name": name, "n": exp.X["train"].shape}, sort_keys=True,
                                  default=str).encode()).hexdigest()[:10]
+    exp.model_key = key
     path = ARTIFACT_DIR / f"main_model_{key}.joblib"
     if path.exists():
         model = joblib.load(path)
@@ -240,6 +242,28 @@ def sens_at_spec(p_val, y_val, p_test, y_test, spec):
     return float((p_test[y_test == 1] >= thr).mean()), float((p_test[y_test == 0] < thr).mean())
 
 
+def bootstrap_sens_change(pids, y, alert_before, alert_after, n_boot=None, seed=0):
+    """Change in sensitivity (after minus before) with a 95% interval, resampling whole PATIENTS.
+
+    alert_before / alert_after: True where the model alarmed on clean / corrupted data.
+    Returns (change, lo, hi). If the interval does not include 0, the change is unlikely to be luck.
+    """
+    n_boot = n_boot or max(S["evaluation"]["n_bootstrap"], 500)
+    pos = (np.asarray(y) == 1)
+    g = pd.DataFrame({"pid": np.asarray(pids), "pos": pos, "b": np.asarray(alert_before) & pos,
+                      "a": np.asarray(alert_after) & pos}).groupby("pid").sum()
+    P, B, A = g["pos"].values, g["b"].values, g["a"].values
+    point = (A.sum() - B.sum()) / max(P.sum(), 1)
+    rng = np.random.default_rng(seed)
+    n, ch = len(g), []
+    for _ in range(n_boot):
+        i = rng.integers(0, n, n)
+        tot = P[i].sum()
+        if tot > 0:
+            ch.append((A[i].sum() - B[i].sum()) / tot)
+    return float(point), float(np.percentile(ch, 2.5)), float(np.percentile(ch, 97.5))
+
+
 # ---------------------------------------------------------------- corruption
 def corrupt_accidental(raw, kind, rate, rng):
     """Ordinary mistakes: decimal_shift (off by 10x), frozen (stuck sensor), drift (slow creep up to 10%)."""
@@ -286,21 +310,55 @@ def nudge(raw, col, amount, signs, mask=None):
     return out
 
 
-def best_directions(raw, score_fn, probe_eps):
-    """For each vital and measurement, which direction (+1 or -1) makes the model see a healthier patient."""
-    best = {}
+def target_rows(raw):
+    """True for every row of a patient who goes on to develop sepsis (the attacker's targets)."""
+    return raw["patient_id"].isin(set(raw.loc[raw["SepsisLabel"] == 1, "patient_id"])).values
+
+
+def best_directions(raw, score_fn, eps, target=None):
+    """For each vital and measurement, which direction (+1 or -1) makes the model see a healthier patient.
+
+    The test nudge has the SAME size (eps) as the attack it is used for, so the direction is right for that
+    size. If `target` is given, only those patients are probed (much faster; the attacker changes nothing else).
+    """
+    full = {c: np.ones(len(raw)) for c in VITALS}
+    sub = raw if target is None else raw[target].reset_index(drop=True)
     for c in VITALS:
-        up = score_fn(nudge(raw, c, probe_eps, np.ones(len(raw))))
-        down = score_fn(nudge(raw, c, probe_eps, -np.ones(len(raw))))
-        best[c] = np.where(down < up, -1.0, 1.0)
-    return best
+        up = score_fn(nudge(sub, c, eps, np.ones(len(sub))))
+        down = score_fn(nudge(sub, c, eps, -np.ones(len(sub))))
+        d = np.where(down < up, -1.0, 1.0)
+        if target is None:
+            full[c] = d
+        else:
+            full[c][target] = d
+    return full
 
 
-def run_attack(raw, eps, signs, target_rows):
+def attack_signs(exp, eps):
+    """Directions for the Tier 1 attacker at size eps. Saved in artifacts/ so scripts 03 and 04 share them."""
+    test_raw = exp.parts["test"]
+    path = ARTIFACT_DIR / f"signs_{exp.model_key}_{eps}.npz"
+    if path.exists():
+        z = np.load(path)
+        if all(c in z and len(z[c]) == len(test_raw) for c in VITALS):
+            return {c: z[c] for c in VITALS}
+    signs = best_directions(test_raw, exp.score, eps, target_rows(test_raw))
+    ARTIFACT_DIR.mkdir(exist_ok=True)
+    np.savez(path, **signs)
+    return signs
+
+
+def random_signs(n_rows, seed):
+    """Control attacker: same size of change, but the direction is a coin flip."""
+    rng = np.random.default_rng(seed)
+    return {c: rng.choice([-1.0, 1.0], size=n_rows) for c in VITALS}
+
+
+def run_attack(raw, eps, signs, target):
     """Tier 1 attacker: nudge every vital by at most eps, only for the targeted rows."""
     attacked = raw
     for c in VITALS:
-        attacked = nudge(attacked, c, eps, signs[c], mask=target_rows)
+        attacked = nudge(attacked, c, eps, signs[c], mask=target)
     return attacked
 
 
