@@ -107,18 +107,30 @@ def assign_splits(df):
 
 
 # ------------------------------------------------------------------ features
-def featurize(raw, medians=None):
+EXTRA_LABS = ["Bilirubin_total", "Bilirubin_direct", "BUN", "Glucose", "pH", "PaCO2", "HCO3", "BaseExcess", "FiO2",
+              "SaO2", "Potassium", "Chloride", "Calcium", "Magnesium", "Phosphate", "Hgb", "Hct", "AST", "Alkalinephos",
+              "PTT", "Fibrinogen", "TroponinI"]
+
+
+def featurize(raw, medians=None, rich=0):
     """Turn raw hourly rows into model inputs. Rows must be sorted by patient and hour.
 
     For each variable we make: the carried-forward value, 'was it measured this hour',
     'hours since it was last measured', and (vitals only) the change over the last few hours.
     Anything still missing is filled with TRAIN medians, so nothing leaks from test data.
+
+    rich = 0  the original feature set
+    rich = 1  adds, for each vital: changes over 2 and 12 hours, and the spread (standard deviation),
+              lowest and highest value over the last 6 hours; plus shock index (HR / SBP) and pulse pressure
+    rich = 2  everything in level 1, plus the other lab tests (each with value, measured flag, hours since)
     """
+    rich = int(rich)
     static_cols = [c for c in STATIC if c in raw.columns]
+    feat = FEATURES + ([c for c in EXTRA_LABS if c in raw.columns and c not in FEATURES] if rich >= 2 else [])
     pid = raw["patient_id"]
     grp = raw.groupby("patient_id")
     new = {}
-    for c in FEATURES:
+    for c in feat:
         measured = raw[c].notna()
         last_hour = raw["hour"].where(measured).groupby(pid).ffill()
         ff = grp[c].ffill()
@@ -127,48 +139,112 @@ def featurize(raw, medians=None):
         new[f"{c}_age_h"] = raw["hour"] - last_hour
         if c in VITALS:
             new[f"{c}_trend"] = ff - ff.groupby(pid).shift(TREND_H)
+    zero_cols, span_cols, derived = [], [], []
+    if rich >= 1:
+        for c in VITALS:
+            ff = new[f"{c}_ffill"]
+            g = ff.groupby(pid)
+            new[f"{c}_d2"], new[f"{c}_d12"] = ff - g.shift(2), ff - g.shift(12)
+            roll = g.rolling(6, min_periods=2)
+            for name, fn in (("sd6", roll.std), ("min6", roll.min), ("max6", roll.max)):
+                new[f"{c}_{name}"] = fn().reset_index(level=0, drop=True).reindex(raw.index)
+            zero_cols += [f"{c}_d2", f"{c}_d12", f"{c}_sd6"]
+            span_cols += [(f"{c}_min6", f"{c}_ffill"), (f"{c}_max6", f"{c}_ffill")]
+        if "HR" in VITALS and "SBP" in VITALS:
+            new["shock_index"] = new["HR_ffill"] / new["SBP_ffill"].where(new["SBP_ffill"] > 0)
+            derived.append("shock_index")
+        if "SBP" in VITALS and "DBP" in VITALS:
+            new["pulse_pressure"] = new["SBP_ffill"] - new["DBP_ffill"]
+            derived.append("pulse_pressure")
     F = pd.concat([raw[static_cols].reset_index(drop=True), pd.DataFrame(new).reset_index(drop=True)], axis=1)
-    fill_cols = [f"{c}_ffill" for c in FEATURES] + static_cols
+    fill_cols = [f"{c}_ffill" for c in feat] + static_cols + derived
     trend_cols = [f"{c}_trend" for c in VITALS]
-    age_cols = [f"{c}_age_h" for c in FEATURES]
+    age_cols = [f"{c}_age_h" for c in feat]
     if medians is None:
         medians = F[fill_cols].median()
     F[fill_cols] = F[fill_cols].fillna(medians).fillna(0)
     F[trend_cols] = F[trend_cols].fillna(0)
     F[age_cols] = F[age_cols].fillna(99)
-    cols = fill_cols + trend_cols + age_cols + [f"{c}_measured" for c in FEATURES]
+    if rich >= 1:
+        F[zero_cols] = F[zero_cols].fillna(0)
+        for col, base in span_cols:
+            F[col] = F[col].fillna(F[base])
+    cols = (fill_cols + trend_cols + age_cols + [f"{c}_measured" for c in feat] + zero_cols
+            + [c for c, _ in span_cols])
     return F[cols].astype("float32").values, medians
+
+
+ADOPT_FILE = ARTIFACT_DIR / "adopted_model.json"
+
+
+def adopted():
+    """The model chosen with scripts/07_improve_model.py --adopt NAME, or None. Delete the json file to undo."""
+    if ADOPT_FILE.exists():
+        try:
+            return json.loads(ADOPT_FILE.read_text())
+        except ValueError:
+            return None
+    return None
 
 
 class Experiment:
     """Everything the scripts need: split data, features, labels, and (later) the main model."""
 
-    def __init__(self, parts, X, y, medians):
-        self.parts, self.X, self.y, self.medians = parts, X, y, medians
+    def __init__(self, parts, X, y, medians, rich=0):
+        self.parts, self.X, self.y, self.medians, self.rich = parts, X, y, medians, rich
         self.model = None
         self.model_name = None
         self.model_key = None
         self.threshold = None
 
     def score(self, raw):
-        X, _ = featurize(raw, self.medians)
+        X, _ = featurize(raw, self.medians, self.rich)
         return self.model.predict_proba(X)[:, 1]
 
 
-def prepare_data():
+def prepare_data(rich=None, external_features=True, train_fraction=1.0):
+    """Load the table, split by patient, and build features.
+
+    rich: feature level (0, 1, 2). None means: the adopted model's level, else settings features: rich, else 0.
+    external_features: set False to skip building features for set B (it can still be scored later).
+    train_fraction: below 1 uses only that share of the training patients (a quick, rough run).
+    """
+    if rich is None:
+        ad = adopted()
+        rich = int(ad["rich"]) if ad else int(S["features"].get("rich", 0))
     df = load_table().sort_values(["patient_id", "hour"]).reset_index(drop=True)
     df = apply_window(df)
     df["split"] = df["patient_id"].map(assign_splits(df))
     parts = {n: df[df["split"] == n].reset_index(drop=True) for n in ("train", "val", "test", "external")
              if (df["split"] == n).any()}
-    Xtr, medians = featurize(parts["train"])
+    del df
+    if train_fraction < 1.0:
+        pat = parts["train"].groupby("patient_id")["SepsisLabel"].max().reset_index()
+        keep, _ = train_test_split(pat, train_size=train_fraction, stratify=pat["SepsisLabel"],
+                                   random_state=S["split"]["seed"])
+        parts["train"] = parts["train"][parts["train"]["patient_id"].isin(set(keep["patient_id"]))].reset_index(drop=True)
+    return with_features(parts, rich, external_features)
+
+
+def with_features(parts, rich, external_features=True):
+    """Build an Experiment from already-split data, at one feature level."""
+    Xtr, medians = featurize(parts["train"], rich=rich)
     X = {"train": Xtr}
     for n, part in parts.items():
-        if n != "train":
-            X[n], _ = featurize(part, medians)
+        if n != "train" and (n != "external" or external_features):
+            X[n], _ = featurize(part, medians, rich)
     y = {n: part["SepsisLabel"].values for n, part in parts.items()}
-    print("Rows per split:", {n: f"{len(p):,}" for n, p in parts.items()})
-    return Experiment(parts, X, y, medians)
+    print("Rows per split:", {n: f"{len(p):,}" for n, p in parts.items()}, f"| feature level {rich}")
+    return Experiment(parts, X, y, medians, rich)
+
+
+def sample_patients(df, max_n, seed=42):
+    """Keep at most max_n patients, with the same share of sepsis patients."""
+    pat = df.groupby("patient_id")["SepsisLabel"].max().reset_index()
+    if not max_n or len(pat) <= max_n:
+        return df.reset_index(drop=True)
+    _, keep = train_test_split(pat, test_size=int(max_n), stratify=pat["SepsisLabel"], random_state=seed)
+    return df[df["patient_id"].isin(set(keep["patient_id"]))].reset_index(drop=True)
 
 
 # -------------------------------------------------------------------- models
@@ -186,10 +262,22 @@ def make_models():
 def get_main_model(exp):
     """Train (or load from artifacts/) the model used by scripts 03 and 04. Delete artifacts/ to retrain."""
     import joblib
+    ad = adopted()
+    if ad and (ARTIFACT_DIR / ad["file"]).exists() and int(ad["rich"]) == int(exp.rich):
+        path = ARTIFACT_DIR / ad["file"]
+        exp.model = joblib.load(path)
+        exp.model_name = f"adopted model '{ad['variant']}'"
+        exp.model_key = "adopted_" + hashlib.md5(path.read_bytes()).hexdigest()[:10]
+        print(f"Loaded {exp.model_name} (features level {exp.rich}). Delete artifacts/adopted_model.json to go back to the plain model.")
+        p_val = exp.model.predict_proba(exp.X["val"])[:, 1]
+        exp.threshold = float(np.quantile(p_val[exp.y["val"] == 0], S["model"]["target_specificity"]))
+        return exp
     models = make_models()
     name = "XGBoost" if "XGBoost" in models else "Logistic regression"
-    key = hashlib.md5(json.dumps({"S": S, "name": name, "n": exp.X["train"].shape}, sort_keys=True,
-                                 default=str).encode()).hexdigest()[:10]
+    ident = {"S": S, "name": name, "n": exp.X["train"].shape}
+    if int(exp.rich):
+        ident["rich"] = int(exp.rich)          # level 0 keeps the old key, so saved models and attack directions stay valid
+    key = hashlib.md5(json.dumps(ident, sort_keys=True, default=str).encode()).hexdigest()[:10]
     exp.model_key = key
     path = ARTIFACT_DIR / f"main_model_{key}.joblib"
     if path.exists():
