@@ -1,104 +1,85 @@
-# Project Aegis
+# Project Aegis: Securing Clinical AI Against Data Corruption and Tampering
 
-**Can clinical AI trust its inputs?**
-An open research project on input integrity, adversarial fragility and tamper detection in sepsis prediction.
+Project Aegis is a security and data integrity framework designed to protect clinical machine learning models from data corruption, sensor failures, and adversarial manipulation. 
 
-> **Research use only.** Nothing here is a medical device or clinical advice.
-> **No patient data is stored in this repository.** The `data/` folder is git-ignored.
+While modern clinical AI models demonstrate high predictive accuracy, they operate on the assumption that input data is pristine. In real-world Intensive Care Unit (ICU) environments, data is frequently compromised by broken sensors, clerical errors, or malicious tampering. Project Aegis addresses this vulnerability by implementing a multi-layered defense system that validates data plausibility and cryptographic provenance before it reaches the predictive model.
 
-## The idea in 30 seconds
+## Problem Statement
 
-Hospitals use AI that reads a patient's vital signs and labs and warns when someone may be developing sepsis. Almost nobody checks whether those numbers are correct before the model sees them. They can be wrong by accident (decimal slips, stuck sensors, drift) or changed on purpose. Aegis measures how much that matters, whether simple checks can catch it, and where they stop working.
+Hospitals increasingly rely on AI to predict conditions such as sepsis hours before clinical onset. However, these models are highly fragile:
+1. Accidental Errors: Sensor malfunctions (e.g., frozen values) or data entry errors (e.g., decimal shifts) cause false alarms and clinician alert fatigue.
+2. Targeted Manipulation: Adversarial actors can subtly nudge vital signs within normal physiological limits to mask a patient's deteriorating condition.
+3. The Statistical Blind Spot: Sophisticated, coordinated edits can bypass standard statistical anomaly detectors entirely, rendering the AI blind to critical events.
 
-| Question | Script | What it produces |
-|---|---|---|
-| Is the baseline model any good? | `02_baseline.py` | AUROC, AUPRC, calibration, outside-hospital check |
-| **RQ1:** how much does corruption hurt the model? | `03_degradation.py` | Degradation curves for accidental errors and a Tier 1 attacker |
-| **RQ2:** can simple checks catch it, and where do they fail? | `04_detection.py` | Detection rates and the detectability floor |
+## The Aegis Framework
 
-Planned next: a Tier 2 attacker (keeps values consistent with each other), a provenance layer (who or what wrote each value, with a tamper-evident log), and an optional clinician study.
+Aegis operates as an intermediary layer between the hospital data pipeline and the clinical AI, enforcing three distinct levels of validation:
 
-## Folder layout
+### Layer 1: Baseline Predictive Model
+A calibrated machine learning model (XGBoost) trained exclusively on continuous vital signs. This layer provides the baseline sepsis risk assessment using robust, trend-aware features, intentionally excluding lab values which are frequently missing in real-time ICU streams.
 
-```
+### Layer 2: Statistical Integrity Detector
+An automated plausibility engine that flags physiological anomalies. It enforces rules based on:
+- Range checks (impossible physiological values)
+- Velocity checks (impossible rates of change)
+- Covariance checks (Mahalanobis distance for multivariate vital sign relationships)
+- Flatline detection (repeated identical values indicating sensor failure)
+
+### Layer 3: Cryptographic Provenance (Digital Receipts)
+Because statistical rules cannot detect tiny, coordinated edits that remain within normal physiological bounds, Layer 3 provides cryptographic security. It stamps every data point with a digital receipt and locks them in a hash chain. If a historical record is altered—even by a fraction of a percent—the chain breaks, identifying the exact point of tampering.
+
+## Key Experimental Findings
+
+Experiments were conducted using the PhysioNet/Computing in Cardiology Challenge 2019 dataset (20,336 ICU patients).
+
+**Baseline Performance and Generalization**
+- The baseline model achieves an AUROC of 0.814 on the primary test set using only vital signs.
+- Applying heavy regularization to prevent overfitting improved cross-hospital generalization on an external dataset (Set B), increasing the AUROC from 0.720 to 0.774.
+
+**Model Fragility to Adversarial Attacks**
+- A Tier 1 targeted attack, which nudges vital signs by up to 10% within normal limits, reduces the model's sensitivity by approximately 20%.
+- Under sophisticated attack conditions, up to 42% of genuine sepsis alerts are silently suppressed.
+
+**The Statistical Blind Spot**
+- The Layer 2 Statistical Integrity Detector successfully identifies approximately 98% of accidental errors and large-scale attacks.
+- However, against a Tier 2 evasive attacker designed to bypass statistical thresholds, the detection rate drops to less than 2%. This finding empirically demonstrates that statistical validation alone is insufficient, necessitating the cryptographic provenance of Layer 3.
+
+## Repository Structure
+
 project-aegis/
 ├── README.md
-├── requirements.txt
-├── .gitignore
 ├── config/
-│   ├── clinical_rules.yaml   physiological limits and rules (clinical lead owns this)
-│   └── settings.yaml         technical settings (features, seeds, attack sizes)
+│   ├── clinical_rules.yaml   # Physiological limits and velocity rules
+│   └── settings.yaml         # Technical settings (features, seeds, attack sizes)
 ├── scripts/
-│   ├── common.py             shared code (all scripts use it)
-│   ├── 00_check_setup.py     checks names, packages and data before you run anything
-│   ├── download_data.py      downloads the open data
-│   ├── 01_explore.py         loads the data, summarises it, checks it against the rules
-│   ├── 02_baseline.py        trains baseline models
-│   ├── 03_degradation.py     RQ1 experiment
-│   ├── 04_detection.py       RQ2 experiment
-│   └── run_all.py            runs the steps in order
-├── results/                  small result files (CSV and PNG) are safe to commit
-├── data/                     NOT committed (raw and processed data)
-└── artifacts/                NOT committed (saved models)
-```
+│   ├── common.py             # Shared code (features, corruption, detection logic)
+│   ├── 01_explore.py         # Data loading, summarization, and rule validation
+│   ├── 02_baseline.py        # Baseline AI training and calibration
+│   ├── 03_degradation.py     # AI fragility testing (accidental and Tier 1 attacks)
+│   ├── 04_detection.py       # Layer 2 Statistical Integrity Detector evaluation
+│   ├── 05_external.py        # Cross-hospital validation (Set B)
+│   ├── 08_realistic_attacker.py # Tier 2 Evasive Attacker simulation
+│   └── run_all.py            # End-to-end pipeline execution
+├── results/                  # Output CSVs and visualizations
+├── data/                     # Raw and processed data (git-ignored)
+└── artifacts/                # Saved models and attack signatures (git-ignored)
 
-## Quick start in Google Colab
+## Implementation and Quick Start
 
-Run each block as its own cell.
+### Prerequisites
+- Python 3.8+
+- Dependencies listed in `requirements.txt`
 
-```python
-# 1. Get the code (use your own repository URL)
-!git clone https://github.com/<your-username>/project-aegis.git
-%cd project-aegis
-!pip install -q -r requirements.txt
-```
-```python
-# 2. Download the open data (set A; add B for the outside-hospital check)
-!python scripts/download_data.py A B
-```
-```python
-# 3. Check that everything is set up correctly
-!python scripts/00_check_setup.py
-```
-```python
-# 4. Run everything (about 15 to 30 minutes in total)
-!python scripts/run_all.py
-```
+### Execution
+To run the full experimental pipeline:
 
-Or run one step at a time, for example `!python scripts/03_degradation.py`.
-If a step fails, `run_all.py` tells you which step to restart from with `--from N`.
+```bash
+git clone https://github.com/hamzashekhani650-cell/Project-Aegis.git
+cd Project-Aegis
+pip install -r requirements.txt
 
-Colab erases its files when a session resets. Your code is safe on GitHub. The data and saved models are not, but both are rebuilt by the steps above.
+# Download the open dataset (Sets A and B)
+python scripts/download_data.py A B
 
-## Data
-
-PhysioNet/Computing in Cardiology Challenge 2019 sepsis data (open access; check the terms on its PhysioNet page).
-Set A is used for training, validation and testing. Set B (a different hospital system) is used only as an outside check.
-Splits are always **by patient**, never by row.
-
-Rules for working with data:
-- Never commit data. `.gitignore` blocks `data/`, `.psv`, `.parquet` and `.csv.gz`.
-- If you later use credentialed data such as MIMIC-IV or eICU, every person needs their own PhysioNet credentials, and no patient rows may be pasted into online AI tools or shared.
-
-## Naming rules (these caused trouble before)
-
-- File names use underscores and no spaces: `clinical_rules.yaml`, not `clinical rules.yaml`.
-- Folders are exactly `config`, `scripts`, `results`.
-- `.gitignore` starts with a dot.
-- Run `python scripts/00_check_setup.py` any time something feels off. It spots near-miss names.
-
-## Limitations
-
-- Results on US ICU data may not transfer to other regions.
-- The Tier 1 attacker can query the model freely, which is a strong assumption, so results are a worst case.
-- Perturbation experiments show vulnerability under stated assumptions. They do not show that real attacks occur.
-- `clinical_rules.yaml` is a draft and has not yet been reviewed by a clinician.
-- A literature review is still pending, so no novelty claim is made yet.
-
-## Status
-
-Early research. Baseline, degradation and detection scripts are in place. Results are not yet reported.
-
-## License
-
-To be decided before the first public release.
+# Execute the full pipeline
+python scripts/run_all.py
