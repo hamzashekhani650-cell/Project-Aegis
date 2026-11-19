@@ -6,3 +6,5 @@ pyarrow
 matplotlib
 xgboost
 awscli
+
+cryptography
