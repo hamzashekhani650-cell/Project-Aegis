@@ -1,10 +1,16 @@
-from .provenance import (
+﻿from .provenance import (
     KeyRegistry,
     ProvenanceEvent,
     ProvenanceLedger,
     VerificationResult,
 )
-from .rules_bridge import load_clinical_config, evaluate_cross_rules
+from .rules_bridge import (
+    load_clinical_config,
+    evaluate_cross_rules,
+    flatline_check,
+    cross_sensor_check,
+    run_statistical_rule_engine,
+)
 
 __all__ = [
     "KeyRegistry",
@@ -13,4 +19,7 @@ __all__ = [
     "VerificationResult",
     "load_clinical_config",
     "evaluate_cross_rules",
+    "flatline_check",
+    "cross_sensor_check",
+    "run_statistical_rule_engine",
 ]
