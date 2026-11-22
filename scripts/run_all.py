@@ -1,4 +1,4 @@
-"""
+﻿"""
 Run the whole pipeline in order, stopping at the first problem.
 
     python scripts/run_all.py              # checks, explore, baseline, degradation, detection, set B check, stronger attackers
@@ -12,7 +12,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 steps = ["00_check_setup.py", "01_explore.py", "02_baseline.py", "03_degradation.py", "04_detection.py",
-         "05_external.py", "06_tier2.py"]
+         "05_external.py", "06_tier2.py", "10_provenance_eval.py"]
 start = int(sys.argv[sys.argv.index("--from") + 1]) if "--from" in sys.argv else 0
 for step in steps[start:]:
     if step == "05_external.py" and not any((ROOT / "data" / "raw" / "training_setB").glob("*.psv")):
@@ -24,3 +24,4 @@ for step in steps[start:]:
     if code != 0:
         raise SystemExit(f"\n{step} stopped with an error. Fix it, then rerun with: python scripts/run_all.py --from {steps.index(step)}")
 print("\nAll steps finished. Results are in the results/ folder.")
+
