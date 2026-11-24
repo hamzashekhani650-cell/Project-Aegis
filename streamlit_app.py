@@ -8,6 +8,48 @@ RESULTS = ROOT / "results"
 
 st.set_page_config(page_title="Project Aegis", page_icon="🛡️", layout="wide")
 
+st.markdown(
+    """
+    <style>
+    .stApp {
+        background: #f4f7f8;
+        color: #172b3a;
+    }
+
+    [data-testid="stSidebar"] {
+        background: #102b3a;
+    }
+
+    [data-testid="stSidebar"] * {
+        color: #f4f7f8;
+    }
+
+    h1, h2, h3 {
+        color: #16394a;
+    }
+
+    [data-testid="stMetric"] {
+        background: #ffffff;
+        border: 1px solid #dce6e9;
+        border-radius: 10px;
+        padding: 16px;
+    }
+
+    [data-testid="stAlert"] {
+        border-radius: 8px;
+    }
+
+    div[data-baseweb="tab-list"] {
+        gap: 8px;
+    }
+
+    button[data-baseweb="tab"] {
+        color: #355568;
+    }
+    </style>
+    """,
+    unsafe_allow_html=True,
+)
 
 @st.cache_data
 def load_result(filename: str) -> pd.DataFrame:
