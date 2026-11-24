@@ -96,6 +96,13 @@ Project-Aegis/
 
 ## Quick start (GitHub Codespaces or any Python 3 environment)
 
+## Run the dashboard
+
+```bash
+pip install -r requirements.txt
+streamlit run streamlit_app.py
+```
+
 Run **one command, then wait** until it prints its final message.
 
 ```bash
