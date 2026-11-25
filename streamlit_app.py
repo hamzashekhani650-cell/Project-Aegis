@@ -13,39 +13,57 @@ st.markdown(
     <style>
     .stApp {
         background: #f4f7f8;
-        color: #172b3a;
+        color: #173042;
     }
 
-    [data-testid="stSidebar"] {
-        background: #102b3a;
+    h1, h2, h3, p, label, li {
+        color: #173042;
     }
 
-    [data-testid="stSidebar"] * {
-        color: #f4f7f8;
-    }
-
-    h1, h2, h3 {
-        color: #16394a;
+    /* Make metric labels and values readable */
+    [data-testid="stMetricLabel"],
+    [data-testid="stMetricLabel"] *,
+    [data-testid="stMetricValue"],
+    [data-testid="stMetricValue"] * {
+        color: #173042 !important;
+        opacity: 1 !important;
     }
 
     [data-testid="stMetric"] {
         background: #ffffff;
-        border: 1px solid #dce6e9;
+        border: 1px solid #d5e1e5;
         border-radius: 10px;
         padding: 16px;
     }
 
+    /* Improve inactive tab contrast */
+    button[role="tab"],
+    button[role="tab"] * {
+        color: #355568 !important;
+        opacity: 1 !important;
+    }
+
+    button[role="tab"][aria-selected="true"],
+    button[role="tab"][aria-selected="true"] * {
+        color: #116a66 !important;
+        font-weight: 700;
+    }
+
+    /* Keep the research notice readable */
     [data-testid="stAlert"] {
         border-radius: 8px;
     }
 
-    div[data-baseweb="tab-list"] {
-        gap: 8px;
-    }
+    [data-testid="stAlert"] {
+    background-color: yellow !important;
+    border-left: 4px solid #b7791f;
+    }d
+    
+    [data-testid="stAlert"] * {
+    color: yellow !important;
+    opacity: 1 !important;
+    }    
 
-    button[data-baseweb="tab"] {
-        color: #355568;
-    }
     </style>
     """,
     unsafe_allow_html=True,
