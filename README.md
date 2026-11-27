@@ -65,6 +65,3 @@ Figures are read from the CSV files in the results folder, so the dashboard alwa
 - Signed records protect data after capture only. They do not protect against a broken sensor or a stolen signing key.
 - This is a research prototype. It is not a medical device and is not for clinical use.
 
-## Author
-
-Hamza Shekhani, BSc Health Information Management, Manipal Academy of Higher Education.
