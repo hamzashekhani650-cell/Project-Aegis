@@ -4,9 +4,6 @@ An interactive dashboard that asks one question: **can hospital AI be trusted wh
 
 Hospitals are starting to use AI to warn doctors early about sepsis, a life-threatening reaction to infection. That AI only knows what the bedside numbers tell it. Project Aegis tests what happens when those numbers are altered, by mistake or on purpose, and what actually protects patients.
 
-**Live demo:** PASTE-YOUR-STREAMLIT-LINK-HERE
-(Free hosting puts the app to sleep when nobody is using it. The first visit can take about 30 seconds to wake it.)
-
 ## What you can do in the dashboard
 
 - **Watch an attack:** a made-up patient, 24 hours of readings. Choose what happens to the data and see what the AI, the data sanity checks and the digital signatures each do about it.
