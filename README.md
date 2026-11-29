@@ -45,6 +45,12 @@ Figures are read from the CSV files in the results folder, so the dashboard alwa
    ```
    python -m streamlit run app.py
    ```
+6. Stop the app:
+   - Press `Ctrl + C` in the terminal where Streamlit is running.
+   - If it is still running in the background on port `8501` (Windows PowerShell):
+     ```powershell
+     Get-NetTCPConnection -LocalPort 8501 -State Listen -ErrorAction SilentlyContinue | Select-Object -ExpandProperty OwningProcess -Unique | Where-Object { $_ -gt 0 } | ForEach-Object { Stop-Process -Id $_ -Force }
+     ```
 
 ## Files
 
